@@ -101,6 +101,8 @@ export function ContactForm() {
   const [errors, setErrors] = useState<Errors>({})
   const [status, setStatus] = useState<Status>('idle')
   const [errorMsg, setErrorMsg] = useState('')
+  // honeypot: hidden from people and screen readers, bots tend to fill it
+  const [hp, setHp] = useState('')
 
   const set = (k: keyof Fields) => (v: string) => setFields((f) => ({ ...f, [k]: v }))
 
@@ -116,7 +118,7 @@ export function ContactForm() {
       const res = await fetch('/api/contact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(fields),
+        body: JSON.stringify({ ...fields, hp_field: hp }),
       })
       if (!res.ok) throw new Error('Request failed')
       setStatus('success')
@@ -176,6 +178,18 @@ export function ContactForm() {
               </div>
               <Field id="subject" label="Subject" value={fields.subject} onChange={set('subject')} error={errors.subject} />
               <Field id="message" label="Message" value={fields.message} onChange={set('message')} error={errors.message} textarea />
+              <div aria-hidden="true" style={{ position: 'absolute', left: '-10000px', width: 1, height: 1, overflow: 'hidden' }}>
+                <label htmlFor="hp_field">Leave this field empty</label>
+                <input
+                  id="hp_field"
+                  name="hp_field"
+                  type="text"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={hp}
+                  onChange={(e) => setHp(e.target.value)}
+                />
+              </div>
             </fieldset>
 
             {status === 'error' && (

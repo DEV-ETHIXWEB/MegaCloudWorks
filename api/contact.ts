@@ -155,36 +155,29 @@ function buildLeadEmailText(name: string, email: string, subject: string, messag
   return `New website inquiry\n\nName: ${name}\nEmail: ${email}\nSubject: ${subject}\n\nMessage:\n${message}\n\n---\nReply directly to this email to respond to ${name}.\nThis message was generated from the MegaCloudWorks website contact form.`
 }
 
-function buildConfirmationEmailHtml(name: string, subject: string, message: string) {
-  const firstName = name.split(' ')[0] || 'there'
-  const safeFirstName = escapeHtml(firstName)
-  const safeSubject = escapeHtml(subject)
-  const safeMessage = escapeHtml(message).replace(/\n/g, '<br>')
+// the visitor copy goes to whatever address was typed into the form, so it
+// carries only fixed text plus a validated first name; echoing the subject or
+// message would let anyone use this domain to send their own text to a stranger
+const FIRST_NAME_RE = /^[A-Za-z\u00C0-\u024F' -]{1,40}$/
+
+function safeFirstName(name: string): string | null {
+  const first = name.split(/\s+/)[0] ?? ''
+  return FIRST_NAME_RE.test(first) ? first : null
+}
+
+function buildConfirmationEmailHtml(name: string) {
+  const firstName = safeFirstName(name)
+  const greeting = firstName ? `Thanks for reaching out, ${escapeHtml(firstName)}.` : 'Thanks for reaching out.'
 
   const body = `
     <tr>
       <td style="padding:32px;">
         <p style="margin:0 0 8px;font-family:${FONT_STACK};font-size:11px;font-weight:800;letter-spacing:0.1em;text-transform:uppercase;color:${BRAND};">Message received</p>
-        <h1 style="margin:0 0 12px;font-family:${FONT_STACK};font-size:22px;font-weight:800;letter-spacing:-0.02em;color:${INK};">Thanks for reaching out, ${safeFirstName}.</h1>
+        <h1 style="margin:0 0 12px;font-family:${FONT_STACK};font-size:22px;font-weight:800;letter-spacing:-0.02em;color:${INK};">${greeting}</h1>
         <p style="margin:0 0 24px;font-family:${FONT_STACK};font-size:14px;line-height:1.65;color:${INK_SOFT};">
           Thank you for contacting MegaCloudWorks. We've successfully received your message and our team will review it shortly.
           Someone from our team will get back to you as soon as possible.
         </p>
-
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:${PAPER_2};border:1px solid ${LINE};border-radius:12px;padding:16px 20px;margin:0 0 24px;">
-          <tr>
-            <td style="padding-bottom:12px;border-bottom:1px solid ${LINE};">
-              <p style="margin:0 0 2px;font-family:${FONT_STACK};font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:${INK_FAINT};">Subject</p>
-              <p style="margin:0;font-family:${FONT_STACK};font-size:14px;color:${INK};">${safeSubject}</p>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding-top:12px;">
-              <p style="margin:0 0 2px;font-family:${FONT_STACK};font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:${INK_FAINT};">Message</p>
-              <p style="margin:0;font-family:${FONT_STACK};font-size:14px;line-height:1.65;color:${INK};">${safeMessage}</p>
-            </td>
-          </tr>
-        </table>
 
         <p style="margin:0 0 24px;font-family:${FONT_STACK};font-size:14px;line-height:1.65;color:${INK_SOFT};">We appreciate you getting in touch and look forward to speaking with you.</p>
 
@@ -206,9 +199,52 @@ function buildConfirmationEmailHtml(name: string, subject: string, message: stri
   return emailShell({ preheader: "Thanks for reaching out to MegaCloudWorks. We've received your message.", body })
 }
 
-function buildConfirmationEmailText(name: string, subject: string, message: string) {
-  const firstName = name.split(' ')[0] || 'there'
-  return `Thanks for reaching out, ${firstName}.\n\nThank you for contacting MegaCloudWorks.\n\nWe've received your message and our team will review it and get back to you as soon as possible.\n\nYour submission:\nSubject: ${subject}\nMessage: ${message}\n\nWe appreciate you getting in touch and look forward to speaking with you.\n\nMegaCloudWorks\nhello@megacloudworks.com\n${SITE_URL}`
+function buildConfirmationEmailText(name: string) {
+  const firstName = safeFirstName(name)
+  const greeting = firstName ? `Thanks for reaching out, ${firstName}.` : 'Thanks for reaching out.'
+  return `${greeting}\n\nThank you for contacting MegaCloudWorks.\n\nWe've received your message and our team will review it and get back to you as soon as possible.\n\nWe appreciate you getting in touch and look forward to speaking with you.\n\nMegaCloudWorks\nhello@megacloudworks.com\n${SITE_URL}`
+}
+
+/* ------------------------------------------------------------------ *
+ * Abuse limits
+ *
+ * Best-effort per-IP limit kept in memory: it resets when the function
+ * instance recycles, which is fine for stopping a single source from
+ * hammering the form. Vercel sets x-forwarded-for / x-real-ip itself.
+ * ------------------------------------------------------------------ */
+
+const RATE_LIMIT = 5
+const RATE_WINDOW_MS = 10 * 60 * 1000
+const hits = new Map<string, number[]>()
+
+function clientIp(req: Request): string {
+  const fwd = req.headers.get('x-forwarded-for')
+  const first = fwd ? fwd.split(',')[0].trim() : ''
+  return first || req.headers.get('x-real-ip') || 'unknown'
+}
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now()
+  const recent = (hits.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS)
+  if (recent.length >= RATE_LIMIT) {
+    hits.set(ip, recent)
+    return true
+  }
+  recent.push(now)
+  hits.set(ip, recent)
+  if (hits.size > 5000) {
+    for (const [key, times] of hits) {
+      if (times.every((t) => now - t >= RATE_WINDOW_MS)) hits.delete(key)
+    }
+  }
+  return false
+}
+
+const LIMITS = { name: 200, email: 254, subject: 300, message: 10000 }
+
+function str(v: unknown): string | null {
+  if (v === undefined || v === null) return ''
+  return typeof v === 'string' ? v : null
 }
 
 export default async function handler(req: Request) {
@@ -216,19 +252,49 @@ export default async function handler(req: Request) {
     return new Response(JSON.stringify({ error: 'Method not allowed' }), { status: 405 })
   }
 
-  let body: { name?: string; email?: string; subject?: string; message?: string }
+  const ip = clientIp(req)
+  if (ip !== 'unknown' && isRateLimited(ip)) {
+    return new Response(JSON.stringify({ error: 'Too many requests. Please try again later.' }), { status: 429 })
+  }
+
+  let body: Record<string, unknown>
   try {
-    body = (await req.json()) as { name?: string; email?: string; subject?: string; message?: string }
+    const parsed: unknown = await req.json()
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
+    body = parsed as Record<string, unknown>
   } catch {
     return new Response(JSON.stringify({ error: 'Invalid request body' }), { status: 400 })
   }
 
-  const name = (body.name ?? '').trim()
-  const email = (body.email ?? '').trim()
-  const subject = (body.subject ?? '').trim()
-  const message = (body.message ?? '').trim()
+  const rawName = str(body.name)
+  const rawEmail = str(body.email)
+  const rawSubject = str(body.subject)
+  const rawMessage = str(body.message)
+  const honeypot = str(body.hp_field)
+  if (rawName === null || rawEmail === null || rawSubject === null || rawMessage === null || honeypot === null) {
+    return new Response(JSON.stringify({ error: 'Invalid form data' }), { status: 400 })
+  }
 
-  if (name.length < 2 || !EMAIL_RE.test(email) || subject.length < 2 || message.length < 10) {
+  // hidden field real visitors never see; only bots fill it
+  if (honeypot !== '') {
+    return new Response(JSON.stringify({ error: 'Invalid form data' }), { status: 400 })
+  }
+
+  const name = rawName.trim()
+  const email = rawEmail.trim()
+  const subject = rawSubject.trim()
+  const message = rawMessage.trim()
+
+  if (
+    name.length < 2 ||
+    name.length > LIMITS.name ||
+    email.length > LIMITS.email ||
+    !EMAIL_RE.test(email) ||
+    subject.length < 2 ||
+    subject.length > LIMITS.subject ||
+    message.length < 10 ||
+    message.length > LIMITS.message
+  ) {
     return new Response(JSON.stringify({ error: 'Invalid form data' }), { status: 400 })
   }
 
@@ -247,7 +313,7 @@ export default async function handler(req: Request) {
       to: [toEmail],
       sender: fromEmail,
       reply_to: email,
-      subject: `New Website Inquiry — ${subject}`,
+      subject: `New Website Inquiry — ${subject.replace(/[\r\n]+/g, ' ')}`,
       html_body: buildLeadEmailHtml(name, email, subject, message),
       text_body: buildLeadEmailText(name, email, subject, message),
     })
@@ -265,9 +331,9 @@ export default async function handler(req: Request) {
         to: [email],
         sender: fromEmail,
         reply_to: fromEmail,
-        subject: 'We received your message — MegaCloudWorks',
-        html_body: buildConfirmationEmailHtml(name, subject, message),
-        text_body: buildConfirmationEmailText(name, subject, message),
+        subject: 'We received your message | MegaCloudWorks',
+        html_body: buildConfirmationEmailHtml(name),
+        text_body: buildConfirmationEmailText(name),
       })
 
       if (confirmationResult.ok === false) {
